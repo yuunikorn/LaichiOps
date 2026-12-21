@@ -1,0 +1,204 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  deleteAdvice,
+  listAdvice,
+  updateAdvice,
+  type Advice,
+} from "@/lib/api";
+import Button from "@/components/ui/Button";
+import OverflowMenu from "@/components/ui/OverflowMenu";
+import CorrectionsTab from "./CorrectionsTab";
+import HistoryTab from "./HistoryTab";
+import ReflectionTab from "./ReflectionTab";
+import SkillsTab from "./SkillsTab";
+import TopicsTab from "./TopicsTab";
+import WorkedOutTab from "./WorkedOutTab";
+import type { MemoryView } from "@/lib/pulseView";
+import { DOMAINS, EmptyState, formatDate } from "./shared";
+import { PageSpinner } from "@/components/ui/Spinner";
+
+const MEMORY_EMPTY = "No memories yet — they're extracted automatically after chats.";
+
+// Counts are shown on the Memory page's groups, not here.
+const ignoreCount = () => {};
+
+// ---------------------------------------------------------------------------
+// One memory list, on its own screen behind the Memory page.
+// ---------------------------------------------------------------------------
+
+export default function MemoryList({ view }: { view: MemoryView }) {
+  // History (Always in the loop) is the signed-in person's own notes; someone
+  // with none to see (not signed in, not on the roster) gets a plain message.
+  const [historyAvailable, setHistoryAvailable] = useState(true);
+  const onHistoryAvailable = useCallback((available: boolean) => setHistoryAvailable(available), []);
+
+  // Learning lays out its own cards: its numbers, then the list.
+  if (view === "reflection") return <ReflectionTab />;
+
+  return (
+    <div className="rounded-2xl border border-line bg-surface-elevated px-4 sm:px-5 py-1">
+      {view === "worked_out" && <WorkedOutTab />}
+      {view === "topics" && <TopicsTab />}
+      {view === "skills" && <SkillsTab />}
+      {view === "advice" && <AdviceTab onCount={ignoreCount} />}
+      {view === "corrections" && <CorrectionsTab onCount={ignoreCount} />}
+      {view === "history" &&
+        (historyAvailable ? (
+          <HistoryTab onCount={ignoreCount} onAvailable={onHistoryAvailable} />
+        ) : (
+          <EmptyState message="There are no notes for you here. They're kept for people on the People list, once they're signed in." />
+        ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Advice
+// ---------------------------------------------------------------------------
+
+function AdviceTab({ onCount }: { onCount: (n: number) => void }) {
+  const [items, setItems] = useState<Advice[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editingId, setEditingId] = useState<number | null>(null);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const rows = await listAdvice();
+      setItems(rows);
+      onCount(rows.length);
+    } finally {
+      setLoading(false);
+    }
+  }, [onCount]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const handleDelete = useCallback(async (id: number) => {
+    if (!window.confirm("Delete this memory? This cannot be undone.")) return;
+    try {
+      await deleteAdvice(id);
+    } catch {
+      window.alert("Failed to delete.");
+      return;
+    }
+    void refresh();
+  }, [refresh]);
+
+  if (loading) return <PageSpinner />;
+  if (items.length === 0) return <EmptyState message={MEMORY_EMPTY} />;
+
+  return (
+    <div className="divide-y divide-line">
+      {items.map((a) => (
+        <AdviceRow
+          key={a.id}
+          advice={a}
+          editing={editingId === a.id}
+          onEdit={() => setEditingId(a.id)}
+          onCancel={() => setEditingId(null)}
+          onSave={async (patch) => {
+            try {
+              await updateAdvice(a.id, patch);
+            } catch {
+              window.alert("Failed to save.");
+              return;
+            }
+            setEditingId(null);
+            void refresh();
+          }}
+          onDelete={() => handleDelete(a.id)}
+        />
+      ))}
+    </div>
+  );
+}
+
+function AdviceRow({
+  advice,
+  editing,
+  onEdit,
+  onCancel,
+  onSave,
+  onDelete,
+}: {
+  advice: Advice;
+  editing: boolean;
+  onEdit: () => void;
+  onCancel: () => void;
+  onSave: (patch: Partial<Advice>) => void;
+  onDelete: () => void;
+}) {
+  const [domain, setDomain] = useState(advice.domain);
+  const [querySummary, setQuerySummary] = useState(advice.query_summary);
+  const [adviceSummary, setAdviceSummary] = useState(advice.advice_summary);
+
+  useEffect(() => {
+    if (editing) {
+      setDomain(advice.domain);
+      setQuerySummary(advice.query_summary);
+      setAdviceSummary(advice.advice_summary);
+    }
+  }, [editing, advice]);
+
+  return (
+    <div className="py-3.5">
+      <div className="flex items-center justify-between gap-3 mb-1">
+        <div className="flex items-center gap-2 text-sm text-fg-muted">
+          <span className="px-2 py-0.5 rounded-lg bg-surface-overlay text-fg font-medium capitalize">{editing ? domain : advice.domain}</span>
+          <span>{formatDate(advice.timestamp)}</span>
+        </div>
+        {!editing && (
+          <OverflowMenu
+            size="sm"
+            label="Memory actions"
+            items={[
+              { label: "Edit", onSelect: onEdit },
+              { label: "Delete", danger: true, onSelect: onDelete },
+            ]}
+          />
+        )}
+      </div>
+      {editing ? (
+        <div className="space-y-2">
+          <select
+            value={domain}
+            onChange={(e) => setDomain(e.target.value)}
+            className="w-full bg-surface border border-line rounded-xl px-3 py-2.5 text-[15px] text-fg focus:outline-none focus:ring-2 focus:ring-accent/40"
+          >
+            {DOMAINS.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select>
+          <input
+            type="text"
+            value={querySummary}
+            onChange={(e) => setQuerySummary(e.target.value)}
+            placeholder="What the user asked"
+            className="w-full bg-surface border border-line rounded-xl px-3 py-2.5 text-[15px] text-fg focus:outline-none focus:ring-2 focus:ring-accent/40"
+          />
+          <textarea
+            value={adviceSummary}
+            onChange={(e) => setAdviceSummary(e.target.value)}
+            placeholder="Advice given"
+            rows={3}
+            className="w-full bg-surface border border-line rounded-xl px-3 py-2.5 text-[15px] text-fg focus:outline-none focus:ring-2 focus:ring-accent/40"
+          />
+          <div className="flex gap-2 justify-end">
+            <Button variant="ghost" size="sm" className="!h-10" onClick={onCancel}>Cancel</Button>
+            <Button variant="primary" size="sm" className="!h-10" onClick={() => onSave({ domain, query_summary: querySummary, advice_summary: adviceSummary })}>
+              Save
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-1">
+          <div className="text-sm text-fg-muted line-clamp-2" title={`Q: ${advice.query_summary}`}>Q: {advice.query_summary}</div>
+          <div className="text-[15px] text-fg line-clamp-2" title={advice.advice_summary}>{advice.advice_summary}</div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1152 @@
+"""Anthropic tool definitions + handlers for managing the external-monitor watchlist.
+
+These tools let the Executive add, list, remove, and tune watchlist
+entries directly from a chat turn — so the principal can say "watch
+Apple's stock and ping me if it drops more than 5% today" or "stop
+watching that competitor's blog, too noisy" and have the right row
+land in / leave the SQLite table.
+
+Sit alongside `create_alert`, `upsert_person`, and the schedule/send
+tools in the Executive's main tool loop. Pattern matches
+``orchestrator/people_tools.py`` — JSON in / JSON out, audit on every
+call, no broken-tool fallbacks.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
+
+from openexecutive.audit import log_event as audit_log
+from openexecutive.monitoring import mailbox
+from openexecutive.monitoring import store as ms
+from openexecutive.monitoring.describe import trigger_line, watch_title
+from openexecutive.monitoring.models import (
+    DECLINE_KIND_EXPLICIT,
+    DECLINE_REASON_NOT_RELEVANT,
+    EXPLICIT_DECLINE_REASONS,
+    MODE_ACTIVE,
+    ORIGIN_EXECUTIVE,
+    ORIGIN_RESEARCH_PROPOSED,
+    RESEARCH_ORIGINS,
+    SOURCE_KIND_MAILBOX,
+    SOURCE_KIND_PAGE_WATCH,
+    SOURCE_KIND_QUERY,
+    is_valid_cadence,
+    is_valid_mode,
+)
+from openexecutive.monitoring.sources import list_registered_kinds
+from openexecutive.monitoring.sources._http import validate_target_url
+from openexecutive.monitoring.target_validation import (
+    WatchlistTargetError,
+    page_watch_target_problem,
+    validate_and_normalize_target,
+)
+from openexecutive.monitoring.validation import (
+    WATCHLIST_SLUG_RE as _SLUG_RE,
+)
+from openexecutive.monitoring.validation import display_label_config, normalize_target
+
+logger = logging.getLogger(__name__)
+
+
+# Cap returned list sizes so the Executive doesn't drown in a long
+# watchlist when it only wants a quick check.
+_LIST_DEFAULT_LIMIT = 50
+
+# Signal types whose target is a URL (validated at insert time).
+_URL_SIGNAL_TYPES: frozenset[str] = frozenset({"rss", "vendor_status", "page_watch"})
+
+
+# --------------------------------------------------------------------- #
+# Tool specs
+# --------------------------------------------------------------------- #
+
+
+ADD_WATCHLIST_ENTRY_TOOL: dict[str, Any] = {
+    "name": "add_watchlist_entry",
+    "description": (
+        "Add an external-condition monitor entry. The Executive watches the "
+        "configured source on a periodic tick and surfaces qualifying changes "
+        "as briefing proposals (via the existing alert pipeline). Use when "
+        "the principal asks the Executive to watch a stock ticker, a vendor "
+        "status page, an RSS / Atom feed, a competitor's changelog, or a "
+        "standing web-search query (e.g. 'Acme Corp layoffs OR funding') for "
+        "developments that no single feed publishes. Also email (signal_type "
+        "'mailbox'): \"tell me every time a sign-up email comes in\", \"let "
+        "me know when Pat replies\", \"watch for Robin's email, and ping me if "
+        "nothing by Wednesday\". It watches your own inbox, the Executive's, and "
+        "theirs too when it is connected, and tells them about every email that "
+        "matches, until they turn it off; never answer that with a reminder or a "
+        "scheduled check."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "slug": {
+                "type": "string",
+                "description": (
+                    "Stable user-visible identifier, kebab-case "
+                    "(e.g. 'stock-aapl', 'vendor-aws', 'rss-acme-changelog'). "
+                    "Used in nudges + audit. Must be unique."
+                ),
+            },
+            "signal_type": {
+                "type": "string",
+                "enum": [
+                    "vendor_status", "rss", "stock", "query", "edgar",
+                    "page_watch", "mailbox",
+                ],
+                "description": (
+                    "Which adapter handles this entry. vendor_status polls "
+                    "Statuspage atom/RSS feeds; rss polls a generic Atom/RSS "
+                    "URL; stock polls Yahoo's chart endpoint for a ticker; "
+                    "query runs a standing natural-language web search on a "
+                    "cadence (billed — uses web search) and surfaces new "
+                    "matching results; edgar polls SEC EDGAR for a public "
+                    "company's new filings (8-K / 10-K / 10-Q / Form 4) by "
+                    "ticker or CIK; page_watch detects content changes on an "
+                    "arbitrary web page that has no feed (e.g. a pricing or "
+                    "careers page); mailbox watches email that reaches you "
+                    "(the Executive) and the person's own inbox when it is "
+                    "connected, and tells them about each email that matches."
+                ),
+            },
+            "target": {
+                "type": "string",
+                "description": (
+                    "For vendor_status / rss / page_watch: the full page/feed "
+                    "URL. For stock: the ticker symbol (e.g. 'AAPL'). "
+                    "For query: the natural-language search to watch "
+                    "(e.g. 'Acme Corp layoffs OR restructuring OR funding'). "
+                    "For edgar: a ticker (e.g. 'AAPL') or CIK (e.g. '320193'). "
+                    "For mailbox: what it watches for, in their words "
+                    "(e.g. 'sign-up emails', 'Pat's reply'). "
+                    "URLs must be public http/https — the SSRF guard "
+                    "rejects file://, private IPs, link-local, etc."
+                ),
+            },
+            "display_label": {
+                "type": "string",
+                "description": (
+                    "Optional human label (e.g. 'Apple', 'AWS', 'Acme "
+                    "Changelog'). Used as a prefix in the normalized "
+                    "summary; defaults to a host-derived label when missing."
+                ),
+            },
+            "trigger": {
+                "type": "object",
+                "description": (
+                    "Optional adapter-specific filter. For stock: "
+                    "{'abs_change_pct_gte': 5} fires when |today vs prev "
+                    "close| ≥ 5%. For rss / vendor_status / query: "
+                    "{'keywords': ['pricing', 'launch']} fires only on "
+                    "matching entries. For edgar: {'forms': ['8-K', '10-K']} "
+                    "limits to those filing types (default 8-K/10-K/10-Q). "
+                    "For mailbox (required, at least one): {'from': "
+                    "['pat@example.com']} for mail from those senders, "
+                    "{'keywords': ['sign up', 'signed up']} for mail whose "
+                    "subject or sender names one; both means both. Words "
+                    "are matched as written, so list the few ways the "
+                    "subject could say it. "
+                    "Add 'only_big': true (any type but stock) only when the "
+                    "principal wants to hear about big changes only. For "
+                    "rss, page_watch and query, a change that meets the "
+                    "trigger comes as a card when it is close to the "
+                    "company, a line in the brief when it may be, and is "
+                    "kept on the watch's page otherwise; add "
+                    "'every_change': true only when they want every change "
+                    "as a card. Pass {} for the per-adapter default."
+                ),
+            },
+            "cadence": {
+                "type": "string",
+                "enum": ["real_time", "15min", "hourly", "daily", "weekly"],
+                "description": (
+                    "How often to check. Never faster than the source "
+                    "allows. Defaults to 'daily' ('15min' for stock and "
+                    "vendor_status, 'real_time' for mailbox)."
+                ),
+            },
+            "for_goal_id": {
+                "type": "integer",
+                "description": (
+                    "The id of the goal this watch serves, from "
+                    "list_department_goals. Set it whenever the watch is "
+                    "there because of a goal."
+                ),
+            },
+            "for_person_id": {
+                "type": "integer",
+                "description": (
+                    "The People id of the teammate this watch is for: what "
+                    "it finds is told to them. Leave out for the person "
+                    "asking (a teammate's own watch tells them; otherwise "
+                    "the principal). An email watch always tells the person "
+                    "who set it up, so it has no effect on one."
+                ),
+            },
+            "route_to_specialist": {
+                "type": "string",
+                "description": (
+                    "Optional hint — which specialist should weigh in on "
+                    "this signal's interpretation (e.g. 'cfo', 'cso', "
+                    "'coo'). PR-C uses this when the reflection LLM decides "
+                    "whether to consult_specialist on a surfaced alert."
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["active", "dry_run"],
+                "description": (
+                    "'active' (default) tells the person on a card when its "
+                    "trigger is met. 'dry_run' is Watch quietly: never a "
+                    "card; what it finds goes only in their next brief. Use "
+                    "it when they ask to hear about it only in the brief, or "
+                    "quietly."
+                ),
+            },
+            "notes": {
+                "type": "string",
+                "description": "Free-text note (max ~500 chars).",
+            },
+            "quiet_by": {
+                "type": "string",
+                "description": (
+                    "Mailbox only: the day (YYYY-MM-DD) to ping them that "
+                    "morning if nothing has matched by then (\"if nothing by "
+                    "Wed, ping me\")."
+                ),
+            },
+        },
+        "required": ["slug", "signal_type", "target"],
+    },
+}
+
+
+LIST_WATCHLIST_TOOL: dict[str, Any] = {
+    "name": "list_watchlist",
+    "description": (
+        "List external-monitor watchlist entries. Use to resolve a slug or "
+        "answer 'what are we currently watching?'. Returns a compact JSON "
+        "list including slug, title, signal_type, target, mode, "
+        "tells_you_when, last_check (what the last check found), "
+        "for_goal_id, for_person_id, fired_count, and last_polled_at."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "signal_type": {
+                "type": "string",
+                "enum": [
+                    "vendor_status", "rss", "stock", "query", "edgar",
+                    "page_watch", "mailbox",
+                ],
+                "description": "Filter by adapter kind. Omit for all kinds.",
+            },
+            "enabled_only": {
+                "type": "boolean",
+                "description": (
+                    "Default true — only return enabled rows. Pass false to "
+                    "see disabled / muted entries too."
+                ),
+            },
+        },
+    },
+}
+
+
+REMOVE_WATCHLIST_ENTRY_TOOL: dict[str, Any] = {
+    "name": "remove_watchlist_entry",
+    "description": (
+        "Hard-delete a watchlist entry by slug (its recorded signal history "
+        "goes with it; alerts it already raised and the audit log stay). Use "
+        "when the principal says 'stop watching X' AND wants the config gone. "
+        "For temporary suppression prefer ``tune_watchlist_entry`` with "
+        "enabled=false. For a research-added watch, an optional ``reason`` "
+        "(not_relevant | too_noisy | wrong_source) is remembered so the "
+        "research pass never re-proposes it."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "Slug of the entry to remove."},
+            "reason": {
+                "type": "string",
+                "enum": ["not_relevant", "too_noisy", "wrong_source"],
+                "description": "Why (research-added watches only); defaults to not_relevant.",
+            },
+        },
+        "required": ["slug"],
+    },
+}
+
+
+TUNE_WATCHLIST_ENTRY_TOOL: dict[str, Any] = {
+    "name": "tune_watchlist_entry",
+    "description": (
+        "Modify an existing watchlist entry. Use to disable a noisy source, "
+        "flip into dry_run mode (Watch quietly: only in the brief, never a card), change the trigger (its threshold, keywords, "
+        "or 'only_big': true for big changes only), set the goal or "
+        "person it is for, or rewrite its notes when the person corrects it. "
+        "Pass only the fields you want to change."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "Slug of the entry to modify."},
+            "enabled": {
+                "type": "boolean",
+                "description": "Toggle on/off. False disables future polling.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["active", "dry_run"],
+                "description": "'active' tells the person on a card; 'dry_run' (Watch quietly) puts it only in their next brief.",
+            },
+            "for_goal_id": {
+                "type": ["integer", "null"],
+                "description": "Goal id this watch serves (list_department_goals); null clears it.",
+            },
+            "for_person_id": {
+                "type": ["integer", "null"],
+                "description": (
+                    "People id of the teammate it is for; null means the principal. "
+                    "No effect on an email watch, which tells only the person who set it up."
+                ),
+            },
+            "cadence": {
+                "type": "string",
+                "enum": ["real_time", "15min", "hourly", "daily", "weekly"],
+            },
+            "trigger": {
+                "type": "object",
+                "description": (
+                    "Replace the trigger filter. Pass {} to clear all "
+                    "filters; pass a new dict to overwrite (no partial "
+                    "merge — keep all fields you want preserved)."
+                ),
+            },
+            "quiet_by": {
+                "type": ["string", "null"],
+                "description": (
+                    "Email watch only: the day (YYYY-MM-DD) to ping them that "
+                    "morning if nothing has matched by then; null clears it. "
+                    "\"Wait another day\" on its ping is the next day."
+                ),
+            },
+            "notes": {
+                "type": "string",
+                "description": (
+                    "What you know about this watch (its What I know). Every "
+                    "check reads it before deciding whether to tell anyone, so "
+                    "when the person corrects a watch (e.g. 'that's our own "
+                    "repo, skip it') put it here: keep what still holds, add "
+                    "the correction, short lines. Replaces the whole note "
+                    "(max ~500 chars)."
+                ),
+            },
+        },
+        "required": ["slug"],
+    },
+}
+
+
+# Research-only tool: the executive_research watchlist pass may only PROPOSE
+# a watch. Deterministic policy (monitoring.research.watch_policy) decides
+# whether it is added on its own or shown to the principal as a suggestion.
+# Not part of WATCHLIST_TOOLS — the chat Executive keeps add_watchlist_entry.
+PROPOSE_WATCH_TOOL: dict[str, Any] = {
+    "name": "propose_watch",
+    "description": (
+        "Propose an ongoing external source for the company to monitor, tied "
+        "to a named company entity (a competitor, vendor or ticker "
+        "from the company context). Policy code decides: a proposal grounded in "
+        "company data and backed by a verified finding is added on its own; "
+        "anything you are not sure about becomes a suggestion the principal "
+        "approves. Never re-propose a target listed as declined."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "Unique kebab-case id, e.g. 'stock-acme', 'rss-acme-blog'."},
+            "signal_type": {
+                "type": "string",
+                "enum": ["stock", "rss", "vendor_status", "edgar", "page_watch", "query"],
+            },
+            "target": {
+                "type": "string",
+                "description": (
+                    "Concrete, real target: a ticker (stock/edgar), a feed or page URL "
+                    "taken from a finding's urls (rss/vendor_status/page_watch), or a "
+                    "search query (query). Never invent a URL. For a news source, "
+                    "watch the page that lists new items (a news, insights or press "
+                    "page) or its RSS feed: never one article, a PDF or other "
+                    "document, or a social profile (those never change and are "
+                    "refused)."
+                ),
+            },
+            "grounding_entity": {
+                "type": "string",
+                "description": (
+                    "The company-context entity this watch is about, by name — a "
+                    "competitor, vendor, ticker or the company itself."
+                ),
+            },
+            "rationale": {
+                "type": "string",
+                "description": "<=240 chars, shown to the principal: why this source is worth watching.",
+            },
+            "finding_index": {
+                "type": "integer",
+                "description": (
+                    "REQUIRED. The 1-based '#N' of the finding this proposal comes "
+                    "from — the one whose urls or text name this source. A proposal "
+                    "with no finding behind it is rejected as having no evidence."
+                ),
+            },
+            "certainty": {
+                "type": "string",
+                "enum": ["confident", "unsure"],
+                "description": (
+                    "'confident' only when the entity is in the company data and the "
+                    "source is the entity's own (its ticker, its site, its status page). "
+                    "'unsure' can only turn an add into a suggestion — never the reverse."
+                ),
+            },
+            "display_label": {
+                "type": "string",
+                "description": "The source's plain name, as a person would say it, e.g. 'GitHub status'.",
+            },
+            "card_line": {
+                "type": "string",
+                "description": (
+                    "One short line the principal reads on the approval card: the plain name, a colon, and why "
+                    "it matters to the company, under 15 words, no ids, codes or jargon. E.g. 'GitHub status: "
+                    "outages could break our deploys.'"
+                ),
+            },
+            "trigger": {"type": "object", "description": "Optional adapter trigger; policy adds quiet defaults."},
+            "route_to_specialist": {"type": "string"},
+        },
+        "required": [
+            "slug", "signal_type", "target", "grounding_entity", "rationale", "finding_index", "certainty",
+        ],
+    },
+}
+
+
+WATCHLIST_TOOLS: list[dict[str, Any]] = [
+    ADD_WATCHLIST_ENTRY_TOOL,
+    LIST_WATCHLIST_TOOL,
+    REMOVE_WATCHLIST_ENTRY_TOOL,
+    TUNE_WATCHLIST_ENTRY_TOOL,
+]
+
+
+# --------------------------------------------------------------------- #
+# Audit helper
+# --------------------------------------------------------------------- #
+
+
+def _audit(
+    tool: str, ok: bool, summary: str, details: dict[str, Any], privacy: dict[str, Any] | None = None,
+) -> None:
+    """``privacy``: an email watch's rows are its owner's alone
+    (``mailbox.audit_privacy``)."""
+    audit_log(
+        "tool_invocation",
+        summary,
+        actor="executive",
+        details={"tool": tool, "ok": ok, **details},
+        **(privacy or {}),
+    )
+
+
+def _err(tool: str, msg: str) -> str:
+    _audit(tool, False, f"{tool} failed: {msg}", {"error": msg[:300]})
+    return json.dumps({"error": msg})
+
+
+# --------------------------------------------------------------------- #
+# Handlers
+# --------------------------------------------------------------------- #
+
+
+async def _validated_target(
+    tool: str, tool_input: dict[str, Any],
+) -> tuple[str, str, str, dict[str, Any], dict[str, Any]] | str:
+    """Shared insert-time validation for add_watchlist_entry / propose_watch.
+
+    Returns ``(slug, signal_type, target, config, trigger)`` with the target
+    validated + normalized (a non-feed rss URL may convert to page_watch), or
+    the JSON error string to return to the model."""
+    try:
+        slug = str(tool_input["slug"]).strip()
+        signal_type = str(tool_input["signal_type"]).strip()
+        target = str(tool_input["target"]).strip()
+    except (KeyError, TypeError) as exc:
+        return _err(tool, f"missing required field: {exc}")
+
+    if not slug or not signal_type or not target:
+        return _err(tool, "slug, signal_type, target are all required and non-empty")
+    if not _SLUG_RE.match(slug):
+        return _err(tool, f"slug {slug!r} must match {_SLUG_RE.pattern}")
+    if signal_type not in list_registered_kinds():
+        return _err(tool, f"signal_type {signal_type!r} has no registered adapter")
+
+    trigger = tool_input.get("trigger") or {}
+    if not isinstance(trigger, dict):
+        return _err(tool, "trigger must be a JSON object")
+
+    if signal_type == SOURCE_KIND_MAILBOX:
+        slug = mailbox.own_slug(slug)
+    if ms.get_watchlist_item_by_slug(slug) is not None:
+        return _err(tool, f"slug {slug!r} already exists; use tune_watchlist_entry to modify")
+
+    if signal_type in _URL_SIGNAL_TYPES:
+        # Reject non-public / unparseable URLs at insert time for every
+        # URL-typed kind (the adapters guard again at poll time, but a junk
+        # row must not land — a dry-run suggestion still polls and is shown
+        # to the principal with an Approve button).
+        ok, reason = validate_target_url(target)
+        if not ok:
+            return _err(tool, f"target {target!r} is not a fetchable public URL: {reason}")
+
+    config = display_label_config(signal_type, tool_input.get("display_label"))
+    # Validate the target before it lands: a non-feed rss URL is converted
+    # to a page_watch (when the page has readable text) or rejected, so the
+    # research workflow can't seed the watchlist with dead feed rows.
+    try:
+        signal_type, target, config = await validate_and_normalize_target(
+            signal_type, target, config,
+        )
+    except WatchlistTargetError as exc:
+        return _err(tool, exc.reason)
+    return slug, signal_type, target, config, trigger
+
+
+def _principal_asked() -> bool:
+    from openexecutive.orchestrator.people_tools import is_principal_on_verified_surface
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    return is_principal_on_verified_surface(current_session.get())
+
+
+def _teammate_asking() -> Any:
+    """The rostered teammate asking on a surface that verified them, else
+    None (``people_tools.teammate_on_verified_surface``). Fails closed."""
+    from openexecutive.orchestrator.people_tools import teammate_on_verified_surface
+    from openexecutive.orchestrator.schedule_tools import current_session
+
+    try:
+        return teammate_on_verified_surface(current_session.get())
+    except Exception:
+        logger.warning("watchlist_tools: teammate lookup failed", exc_info=True)
+        return None
+
+
+def _default_person(for_ids: dict[str, int | None]) -> int | None:
+    """Who a new watch tells: the person the call named, else the teammate
+    who asked for it (what it finds is theirs), else the principal (None).
+    A null person names no one, so it is the asker's too (a teammate's
+    watch sent with null used to tell the owner)."""
+    if for_ids.get("route_to_person_id") is not None:
+        return for_ids["route_to_person_id"]
+    teammate = _teammate_asking()
+    return getattr(teammate, "id", None) if teammate is not None else None
+
+
+def _own_watch_of(route_to: int | None, for_ids: dict[str, int | None]) -> int | None:
+    """Whose own watch a new one is: the person asking, when it tells them
+    and serves no goal. It came from their own chat, so it is theirs alone
+    like the chat (``monitoring.mailbox.set_by``); one set for someone else
+    or for a goal is the company's (None)."""
+    speaker = _speaker_id()
+    if speaker is None or for_ids.get("goal_id") is not None:
+        return None
+    if route_to == speaker or (route_to is None and _teammate_asking() is None):
+        return speaker
+    return None
+
+
+def _speaker_id() -> int | None:
+    """The People id of whoever this turn is for, when a surface verified
+    them (a teammate, or the principal), else None."""
+    teammate = _teammate_asking()
+    if teammate is not None:
+        return getattr(teammate, "id", None)
+    if _principal_asked():
+        from openexecutive.people.store import find_principal_person
+
+        principal = find_principal_person()
+        return principal.id if principal is not None else None
+    return None
+
+
+def _shown(item: Any) -> bool:
+    """Whether the person this turn is for may see this watch: an email
+    watch is its owner's alone (``monitoring.mailbox.shown_to``)."""
+    return item is not None and mailbox.shown_to(item, _speaker_id())
+
+
+async def _email_watch(
+    tool: str, trigger: dict[str, Any], config: dict[str, Any], quiet_by: object,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | str:
+    """``(config, trigger, reply)`` for an email watch set up by the person
+    this turn is for, or the JSON string to return. Whose watch it is is
+    never an argument: it is the speaker's. It watches the Executive's inbox,
+    and theirs too whenever it is connected (``monitoring.mailbox``);
+    ``reply`` says which, for the words of the answer."""
+    from openexecutive.delegation.gmail import gmail_status
+    from openexecutive.people.store import get_person
+
+    owner = _speaker_id()
+    person = get_person(owner) if owner is not None else None
+    if person is None or person.id is None:
+        return _err(tool, "no one on People is asking in this conversation, so there is no one for the watch to tell")
+    cleaned = mailbox.clean_trigger(trigger)
+    if not cleaned:
+        return _err(tool, "say who the email is from (trigger.from) or words its subject has (trigger.keywords)")
+    now = datetime.now(UTC)
+    day = mailbox.clean_quiet_by(quiet_by, today=now.astimezone(_zone()).date())
+    if isinstance(day, str):
+        return _err(tool, day)
+    config = {**mailbox.owner_config(config, person.id), **mailbox.quiet_config(day, now)}
+    # Only whether their own inbox can be read: nothing in it is opened on
+    # this turn, so setting a watch never counts as having read their mail.
+    own = await gmail_status(person.email) == "connected"
+    return config, cleaned, _watch_words(own, day, principal=person.is_principal is True)
+
+
+def _zone() -> Any:
+    from openexecutive.memory.workspace_settings import get_user_timezone
+
+    return get_user_timezone()
+
+
+def _watch_words(own_inbox: bool, day: Any, *, principal: bool) -> dict[str, Any]:
+    """What the reply says about a new email watch. It tells only email its
+    owner could already see (``mailbox.seen_by``): the Executive's inbox is
+    the principal's to read, so a teammate's watch reads their own inbox
+    (and their own mail with the Executive)."""
+    ping = f" If nothing comes by {day:%a %b} {day.day}, I'll ping you that morning." if day else ""
+    if principal:
+        where = "emails me or your inbox" if own_inbox else "emails me"
+        watches = "the Executive's inbox and their own" if own_inbox else "the Executive's inbox"
+        extra = ""
+    else:
+        where = "emails your inbox" if own_inbox else "emails you"
+        watches = "their own inbox" if own_inbox else "nothing yet: their own inbox isn't connected"
+        extra = (
+            "" if own_inbox else
+            " Then say in a line that it starts once their own inbox is connected, since email to you,"
+            " the Executive, is read by the owner, and it only tells them email they can already see."
+        )
+    return {
+        "watches": watches,
+        "quiet_by": day.isoformat() if day else None,
+        "note": (
+            f"Say it in a line or two, like: 'I'll tell you each time <who> {where}.{ping}' "
+            f"Then that it's on their watch list, by its name.{extra}"
+        ),
+    }
+
+
+def _scan_soon() -> None:
+    """Bring the monitor's next pass forward so a new watch gets its first
+    check within a minute, not up to a whole scan interval later."""
+    from openexecutive.monitoring.pipeline import scan_soon
+
+    try:
+        scan_soon()
+    except Exception:
+        logger.warning("watchlist_tools: couldn't bring the next scan forward", exc_info=True)
+
+
+def _own_words(note: str) -> str:
+    """A watch's last-check note when it is the scan's own wording. A note
+    that quotes what a feed or page said ("Told you: ...", "Noticed: ...")
+    is left out: that text comes from outside and this tool's result is
+    read as the Executive's own data."""
+    return "" if note.startswith(("Told you:", "Noticed:")) else note
+
+
+def _for_ids(tool: str, tool_input: dict[str, Any]) -> dict[str, int | None] | str:
+    """The ``for_goal_id`` / ``for_person_id`` a call passed, checked against
+    the goals and the team, as watchlist columns. Returns the JSON error
+    string when one names nothing."""
+    out: dict[str, int | None] = {}
+    for key, column in (("for_goal_id", "goal_id"), ("for_person_id", "route_to_person_id")):
+        if key not in tool_input:
+            continue
+        raw = tool_input[key]
+        if raw is None:
+            out[column] = None
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return _err(tool, f"{key} must be an integer id")
+        if column == "route_to_person_id" and not _principal_asked():
+            # What a watch finds is sent to that person, so only the
+            # principal, on a surface that verified them, picks who.
+            return _err(tool, "only the principal can choose who a watch tells; they can set it on the watch's page")
+        if column == "goal_id":
+            from openexecutive.departments import store as departments
+
+            if departments.get_goal(raw) is None:
+                return _err(tool, f"no goal has id {raw}; use list_department_goals")
+        else:
+            from openexecutive.people import store as people
+
+            person = people.get_person(raw)
+            if person is None or person.archived or person.kind != "team":
+                return _err(tool, f"no teammate has id {raw}")
+        out[column] = raw
+    return out
+
+
+# How often a watch made in chat is checked when the request names no pace:
+# a price or a status page moves within minutes, an inbox right away, and
+# a page, feed or search is read once a day, like a research watch.
+_FAST_CADENCE = {SOURCE_KIND_MAILBOX: "real_time", "stock": "15min", "vendor_status": "15min"}
+
+
+def _default_cadence(signal_type: str) -> str:
+    return _FAST_CADENCE.get(signal_type, "daily")
+
+
+def _overlapping(signal_type: str, target: str) -> list[dict[str, str]]:
+    """The company's watches that already watch the same thing: the same
+    source, or for a web search a query of mostly the same words. Said back
+    so the Executive can offer to fold them into one; never a reason not to
+    add the new one."""
+    from openexecutive.monitoring.sources.query import same_story, story_words
+
+    want = normalize_target(signal_type, target)
+    words = story_words(target)
+    out: list[dict[str, str]] = []
+    for other in ms.list_watchlist(signal_type=signal_type):
+        if mailbox.set_by(other) is not None or mailbox.is_mailbox(other):
+            continue
+        same = normalize_target(other.signal_type, other.target) == want or (
+            signal_type == SOURCE_KIND_QUERY and same_story(words, story_words(other.target))
+        )
+        if same:
+            out.append({"slug": other.slug, "title": watch_title(other)})
+    return out[:5]
+
+
+async def handle_add_watchlist_entry(tool_input: dict[str, Any]) -> str:
+    from openexecutive.delegation.lockdown import outside_reach_reason, outside_reach_refusal
+
+    tool = "add_watchlist_entry"
+    # A watch on their own inbox fetches nothing outside, so their own mail
+    # read never holds it (lockdown.own_inbox_watch); a sender's words do.
+    if outside_reach_reason(tool, tool_input) and (refused := outside_reach_refusal(tool)) is not None:
+        return refused
+    validated = await _validated_target(tool, tool_input)
+    if isinstance(validated, str):
+        return validated
+    slug, signal_type, target, config, trigger = validated
+    words: dict[str, Any] = {}
+    if signal_type == SOURCE_KIND_MAILBOX:
+        watch = await _email_watch(tool, trigger, config, tool_input.get("quiet_by"))
+        if isinstance(watch, str):
+            return watch
+        config, trigger, words = watch
+
+    cadence = str(tool_input.get("cadence") or _default_cadence(signal_type))
+    if not is_valid_cadence(cadence):
+        return _err(tool, f"unknown cadence {cadence!r}")
+
+    mode = str(tool_input.get("mode", MODE_ACTIVE))
+    if not is_valid_mode(mode):
+        return _err(tool, f"unknown mode {mode!r}")
+
+    for_ids = _for_ids(tool, tool_input)
+    if isinstance(for_ids, str):
+        return for_ids
+    route_to = _default_person(for_ids)
+    if signal_type != SOURCE_KIND_MAILBOX and (own := _own_watch_of(route_to, for_ids)) is not None:
+        config = mailbox.own_config(config, own)
+        # It tells them by name, the principal too, so it stays theirs
+        # whoever is principal later.
+        route_to = own
+        # Hidden like an email watch, so named like one: no one else's watch
+        # name runs into it, and trying names can't find it.
+        slug = mailbox.own_slug(slug)
+
+    overlaps = [] if signal_type == SOURCE_KIND_MAILBOX else _overlapping(signal_type, target)
+    try:
+        new_id = ms.insert_watchlist_item(
+            slug=slug,
+            signal_type=signal_type,
+            target=target,
+            config=config,
+            trigger=trigger,
+            cadence=cadence,
+            route_to_specialist=str(tool_input.get("route_to_specialist", "")),
+            route_to_person_id=route_to,
+            goal_id=for_ids.get("goal_id"),
+            mode=mode,
+            notes=str(tool_input.get("notes", ""))[:500],
+            origin=ORIGIN_EXECUTIVE,
+        )
+    except Exception as exc:
+        logger.exception("add_watchlist_entry: insert failed")
+        return _err(tool, f"insert failed: {exc}")
+    _scan_soon()
+
+    own = config.get(mailbox.OWNER_KEY if signal_type == SOURCE_KIND_MAILBOX else mailbox.SET_BY_KEY)
+    privacy = {"private": True, "private_to_person": own} if own is not None else None
+    _audit(
+        tool, True,
+        f"add_watchlist_entry: created {slug!r} ({signal_type})",
+        {
+            "watchlist_id": new_id,
+            "slug": slug,
+            "signal_type": signal_type,
+            "target": target,
+            "mode": mode,
+        },
+        privacy,
+    )
+    return json.dumps({
+        "ok": True,
+        "id": new_id,
+        "slug": slug,
+        "signal_type": signal_type,
+        "mode": mode,
+        **words,
+        # Watches already on the same thing: tell the person and offer to
+        # keep one (remove_watchlist_entry), so one story isn't told twice.
+        **({"overlaps": overlaps} if overlaps else {}),
+    })
+
+
+async def handle_propose_watch(tool_input: dict[str, Any], collector: list[Any]) -> str:
+    """Validate a research proposal and queue it for the watch policy.
+
+    Nothing is written here — ``watch_policy.apply_proposals`` runs after the
+    model's turn and decides add / suggest / reject. A target the principal
+    declined is refused HERE so a new slug cannot route around the decline.
+    """
+    from openexecutive.monitoring.research.watch_policy import (
+        MAX_CARD_LINE,
+        WatchProposal,
+        entity_declined,
+    )
+
+    tool = "propose_watch"
+    # Decline checks come first — before the target is fetched for
+    # validation, so a declined source is never even requested again.
+    raw_type = str(tool_input.get("signal_type", "")).strip()
+    raw_target = str(tool_input.get("target", "")).strip()
+    if raw_type == SOURCE_KIND_MAILBOX:
+        return _err(tool, "research watches the outside world; a person's inbox is theirs to watch (add_watchlist_entry)")
+    if raw_target and ms.is_declined(normalize_target(raw_type, raw_target)):
+        return _err(tool, f"target {raw_target!r} was declined by the principal — do not re-propose it")
+    entity = str(tool_input.get("grounding_entity", ""))[:120]
+    if entity_declined(entity, ms.list_declines()):
+        return _err(tool, f"the principal declined watching {entity!r} — do not re-propose it")
+
+    validated = await _validated_target(tool, tool_input)
+    if isinstance(validated, str):
+        return validated
+    slug, signal_type, target, config, trigger = validated
+
+    if signal_type == SOURCE_KIND_PAGE_WATCH and (problem := page_watch_target_problem(target)):
+        # A research watch on a page that never changes polls forever and
+        # reports nothing. Say what to watch instead so the model can
+        # re-propose in the same turn.
+        return _err(
+            tool,
+            f"target {target!r} would never report anything: {problem}. Propose the "
+            "site's news, insights or press page, or its RSS feed, instead.",
+        )
+
+    normalized = normalize_target(signal_type, target)
+    if ms.is_declined(normalized):
+        # The rss → page_watch conversion can change the target; re-check.
+        return _err(tool, f"target {target!r} was declined by the principal — do not re-propose it")
+
+    certainty = str(tool_input.get("certainty", "unsure")).strip().lower()
+    if certainty not in ("confident", "unsure"):
+        certainty = "unsure"
+    raw_index = tool_input.get("finding_index")
+    finding_index: int | None
+    try:
+        # 1-based "#N" from the findings turn; 0 or negative means "none".
+        # Tolerated here even though the schema requires it: the policy
+        # links the finding that cites the source when it is missing.
+        finding_index = int(raw_index) - 1 if raw_index is not None and int(raw_index) >= 1 else None
+    except (TypeError, ValueError):
+        finding_index = None
+    if any(getattr(p, "slug", "") == slug for p in collector):
+        return _err(tool, f"slug {slug!r} was already proposed this run")
+
+    collector.append(WatchProposal(
+        slug=slug,
+        signal_type=signal_type,
+        target=target,
+        normalized_target=normalized,
+        rationale=str(tool_input.get("rationale", ""))[:240],
+        grounding_entity=entity,
+        finding_index=finding_index,
+        certainty=certainty,
+        config=config,
+        trigger=trigger,
+        route_to_specialist=str(tool_input.get("route_to_specialist", ""))[:32],
+        display_label=str(tool_input.get("display_label", ""))[:120],
+        # Over-long lines are dropped, never cut mid-word: the card then says
+        # what it watches in its own words.
+        card_line=line if len(line := " ".join(str(tool_input.get("card_line", "")).split())) <= MAX_CARD_LINE else "",
+    ))
+    return json.dumps({"ok": True, "queued": slug, "signal_type": signal_type})
+
+
+async def handle_list_watchlist(tool_input: dict[str, Any]) -> str:
+    tool = "list_watchlist"
+    signal_type = tool_input.get("signal_type")
+    enabled_only = bool(tool_input.get("enabled_only", True))
+    try:
+        items = ms.list_watchlist(
+            enabled_only=enabled_only,
+            signal_type=signal_type,
+            for_person=_speaker_id(),
+        )
+    except Exception as exc:
+        logger.exception("list_watchlist: failed")
+        return _err(tool, f"list failed: {exc}")
+
+    out = [
+        {
+            "id": i.id,
+            "slug": i.slug,
+            "signal_type": i.signal_type,
+            "target": i.target,
+            "cadence": i.cadence,
+            "mode": i.mode,
+            "enabled": i.enabled,
+            "title": watch_title(i),
+            "tells_you_when": trigger_line(i.signal_type, i.trigger_json),
+            **({"quiet_by": q.isoformat()} if (q := mailbox.quiet_by(i)) is not None else {}),
+            "last_check": _own_words(i.last_check_note),
+            "for_goal_id": i.goal_id,
+            "for_person_id": i.route_to_person_id,
+            "route_to_specialist": i.route_to_specialist,
+            "fired_count": i.fired_count,
+            "last_polled_at": i.last_polled_at,
+            "last_fired_at": i.last_fired_at,
+        }
+        for i in items[:_LIST_DEFAULT_LIMIT]
+    ]
+    _audit(
+        tool, True,
+        f"list_watchlist returned {len(out)}",
+        {"count": len(out), "signal_type": signal_type, "enabled_only": enabled_only},
+    )
+    return json.dumps({"watchlist": out, "count": len(out)})
+
+
+async def handle_remove_watchlist_entry(tool_input: dict[str, Any]) -> str:
+    tool = "remove_watchlist_entry"
+    try:
+        slug = str(tool_input["slug"]).strip()
+    except (KeyError, TypeError) as exc:
+        return _err(tool, f"missing slug: {exc}")
+    if not slug:
+        return _err(tool, "slug is required and cannot be empty")
+
+    item = ms.get_watchlist_item_by_slug(slug)
+    if item is None or not _shown(item):
+        return _err(tool, f"slug {slug!r} not found")
+
+    try:
+        removed = ms.delete_watchlist_item(item.id or 0)
+    except Exception as exc:
+        logger.exception("remove_watchlist_entry: delete failed")
+        return _err(tool, f"delete failed: {exc}")
+
+    # "Stop watching" a research-added source is feedback: remember the
+    # decline so the research pass never re-proposes it under a new slug.
+    if removed and item.origin in RESEARCH_ORIGINS:
+        reason = str(tool_input.get("reason") or DECLINE_REASON_NOT_RELEVANT)
+        if reason not in EXPLICIT_DECLINE_REASONS:
+            reason = DECLINE_REASON_NOT_RELEVANT
+        try:
+            ms.insert_decline(
+                normalized_target=normalize_target(item.signal_type, item.target),
+                kind=DECLINE_KIND_EXPLICIT,
+                reason=reason,
+                signal_type=item.signal_type,
+                slug=item.slug,
+            )
+        except Exception:
+            logger.exception("remove_watchlist_entry: decline record failed")
+
+    _audit(
+        tool, removed,
+        f"remove_watchlist_entry: {slug} ({'deleted' if removed else 'no-op'})",
+        {"slug": slug, "watchlist_id": item.id, "removed": removed},
+        mailbox.audit_privacy(item),
+    )
+    return json.dumps({"ok": removed, "slug": slug, "signal_type": item.signal_type})
+
+
+async def handle_tune_watchlist_entry(tool_input: dict[str, Any]) -> str:
+    from openexecutive.delegation.lockdown import outside_reach_reason, outside_reach_refusal
+
+    tool = "tune_watchlist_entry"
+    # A watch on their own inbox fetches nothing outside, so their own mail
+    # read never holds it (lockdown.own_inbox_watch); a sender's words do.
+    if outside_reach_reason(tool, tool_input) and (refused := outside_reach_refusal(tool)) is not None:
+        return refused
+    try:
+        slug = str(tool_input["slug"]).strip()
+    except (KeyError, TypeError) as exc:
+        return _err(tool, f"missing slug: {exc}")
+    if not slug:
+        return _err(tool, "slug is required and cannot be empty")
+
+    item = ms.get_watchlist_item_by_slug(slug)
+    if item is None or not _shown(item):
+        return _err(tool, f"slug {slug!r} not found")
+    assert item.id is not None
+
+    # Validate every field BEFORE building the UPDATE so a bad value
+    # short-circuits without leaving a partial change on disk. All
+    # validated fields are applied in a single transaction via
+    # `update_watchlist_fields` — that keeps tune_* atomic (the
+    # previous split between set_enabled and a bulk UPDATE could
+    # half-apply a tune on a transient SQLite error).
+    fields: dict[str, Any] = {}
+    changes: list[str] = []
+
+    if item.origin == ORIGIN_RESEARCH_PROPOSED and any(
+        k in tool_input for k in ("mode", "enabled", "cadence", "trigger", "for_person_id")
+    ):
+        # A pending research suggestion leaves the pending state only through
+        # the principal's approve / decline — never by a tune from a model —
+        # and it goes live with the quiet defaults policy gave it, not with
+        # a cadence / floor / trigger loosened while it waited.
+        return _err(
+            tool,
+            f"{slug!r} is a pending research suggestion; the principal approves or "
+            "declines it on the watch list (only notes can be edited meanwhile)",
+        )
+    if "enabled" in tool_input:
+        enabled = bool(tool_input["enabled"])
+        fields["enabled"] = 1 if enabled else 0
+        changes.append(f"enabled={enabled}")
+    if "mode" in tool_input:
+        mode = str(tool_input["mode"])
+        if not is_valid_mode(mode):
+            return _err(tool, f"unknown mode {mode!r}")
+        fields["mode"] = mode
+        changes.append(f"mode={mode}")
+    for_ids = _for_ids(tool, tool_input)
+    if isinstance(for_ids, str):
+        return for_ids
+    for column, value in for_ids.items():
+        fields[column] = value
+        changes.append(f"{column}={value}")
+    if "cadence" in tool_input:
+        v = str(tool_input["cadence"])
+        if not is_valid_cadence(v):
+            return _err(tool, f"unknown cadence {v!r}")
+        fields["cadence"] = v
+        changes.append(f"cadence={v}")
+    if "trigger" in tool_input:
+        trig = tool_input["trigger"] or {}
+        if not isinstance(trig, dict):
+            return _err(tool, "trigger must be a JSON object")
+        if mailbox.is_mailbox(item):
+            trig = mailbox.clean_trigger(trig)
+            if not trig:
+                return _err(tool, "say who the email is from (trigger.from) or words its subject has (trigger.keywords)")
+        fields["trigger_json"] = json.dumps(trig)
+        changes.append("trigger replaced")
+    if "notes" in tool_input:
+        fields["notes"] = str(tool_input["notes"])[:500]
+        changes.append("notes updated")
+    quiet: dict[str, Any] = {}
+    if "quiet_by" in tool_input:
+        if not mailbox.is_mailbox(item):
+            return _err(tool, "quiet_by is for an email watch")
+        now = datetime.now(UTC)
+        day = mailbox.clean_quiet_by(tool_input["quiet_by"], today=now.astimezone(_zone()).date())
+        if isinstance(day, str):
+            return _err(tool, day)
+        quiet = mailbox.quiet_config(day, now)
+        changes.append(f"quiet_by={day.isoformat() if day else None}")
+
+    if not fields and not quiet:
+        return _err(tool, "nothing to change — pass at least one tunable field")
+
+    try:
+        if fields:
+            ms.update_watchlist_fields(item.id, fields)
+        for key, value in quiet.items():
+            ms.set_watchlist_config_key(item.id, key, value)
+    except Exception as exc:
+        logger.exception("tune_watchlist_entry: UPDATE failed")
+        return _err(tool, f"UPDATE failed: {exc}")
+
+    # Audit MUST include the actual changes so a later 'why is this
+    # muted?' question can be answered from the audit log alone.
+    _audit(
+        tool, True,
+        f"tune_watchlist_entry: {slug} -> {', '.join(changes)}",
+        {"slug": slug, "watchlist_id": item.id, "changes": changes},
+        mailbox.audit_privacy(item),
+    )
+    return json.dumps({"ok": True, "slug": slug, "signal_type": item.signal_type, "changes": changes})
+
+
+def speakers_own_row(tool_name: str, tool_input: Any, result: Any = None) -> bool:
+    """Whether the Executive's dispatch row for a watch-list call is the
+    speaker's alone: it sets up or changes a watch on their own inbox, or
+    its result names one (every result here names the kind of each watch
+    it touched). Such a row quotes who the email is from and what it says,
+    like every row the watch writes itself (``mailbox.audit_privacy``).
+    Never raises; False when unsure."""
+    if tool_name not in WATCHLIST_TOOL_HANDLERS:
+        return False
+    from openexecutive.delegation.lockdown import own_inbox_watch
+
+    if own_inbox_watch(tool_name, tool_input):
+        return True
+    try:
+        data = json.loads(result) if isinstance(result, str) else None
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    touched = [data, *(w for w in data.get("watchlist") or [] if isinstance(w, dict))]
+    return any(w.get("signal_type") == SOURCE_KIND_MAILBOX for w in touched)
+
+
+WATCHLIST_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[str]]] = {
+    "add_watchlist_entry": handle_add_watchlist_entry,
+    "list_watchlist": handle_list_watchlist,
+    "remove_watchlist_entry": handle_remove_watchlist_entry,
+    "tune_watchlist_entry": handle_tune_watchlist_entry,
+}
+
+
+__all__ = [
+    "ADD_WATCHLIST_ENTRY_TOOL",
+    "LIST_WATCHLIST_TOOL",
+    "REMOVE_WATCHLIST_ENTRY_TOOL",
+    "TUNE_WATCHLIST_ENTRY_TOOL",
+    "WATCHLIST_TOOLS",
+    "WATCHLIST_TOOL_HANDLERS",
+    "handle_add_watchlist_entry",
+    "handle_list_watchlist",
+    "handle_remove_watchlist_entry",
+    "handle_tune_watchlist_entry",
+    "speakers_own_row",
+]

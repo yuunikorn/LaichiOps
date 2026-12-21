@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "open-executive": {
+      "url": "http://localhost:8000/mcp/"
+    }
+  }
+}
